@@ -1,5 +1,5 @@
 """Member 1 GUI: controls + original / result image views."""
-from PyQt5.QtCore import Qt
+from PyQt5.QtCore import Qt, pyqtSignal
 from PyQt5.QtWidgets import (QApplication, QComboBox, QFileDialog, QFormLayout, QGroupBox, QHBoxLayout,
                              QLabel, QMessageBox, QPushButton, QSpinBox, QVBoxLayout, QWidget)
 
@@ -11,6 +11,8 @@ GLOBAL, LOCAL = "Global", "Local (sliding window)"
 
 
 class ThresholdingTab(QWidget):
+    image_loaded = pyqtSignal(object, str)
+
     def __init__(self):
         super().__init__()
         self.gray = None
@@ -36,6 +38,7 @@ class ThresholdingTab(QWidget):
         self.step_spin.setValue(8)
 
         self.apply_button = QPushButton("Apply")
+        self.apply_button.setObjectName("primaryButton")
 
         form = QFormLayout()
         form.addRow("Method:", self.method_box)
@@ -53,7 +56,7 @@ class ThresholdingTab(QWidget):
         controls.setFixedWidth(260)
 
         self.original_view = ImageView("Original")
-        self.result_view = ImageView("Result")
+        self.result_view = ImageView("Result", allow_drop=False)
         views = QHBoxLayout()
         views.addWidget(self._titled("Original", self.original_view))
         views.addWidget(self._titled("Result", self.result_view))
@@ -75,6 +78,7 @@ class ThresholdingTab(QWidget):
         self.apply_button.clicked.connect(self._apply)
         self.method_box.currentTextChanged.connect(self._update_control_states)
         self.mode_box.currentTextChanged.connect(self._update_control_states)
+        self.original_view.image_dropped.connect(self._load_from_path)
 
     def _update_control_states(self):
         self.classes_spin.setEnabled(self.method_box.currentText() == thresholding.SPECTRAL)
@@ -83,20 +87,33 @@ class ThresholdingTab(QWidget):
         self.step_spin.setEnabled(is_local)
         self.apply_button.setEnabled(self.gray is not None)
 
+    def set_image(self, rgb):
+        """Receive a shared RGB image without re-emitting image_loaded."""
+        self.gray = to_gray(rgb)
+        self.original_view.show_array(self.gray)
+        self.result_view.clear()
+        self._update_control_states()
+
+    def reset_result(self):
+        """Clear the thresholding result view while keeping the loaded image."""
+        self.result_view.clear()
+
     # ---------- actions ----------
     def _load_image(self):
         path, _ = QFileDialog.getOpenFileName(self, "Open image", "",
                                               "Images (*.png *.jpg *.jpeg *.bmp *.tif *.tiff)")
         if not path:
             return
+        self._load_from_path(path)
+
+    def _load_from_path(self, path):
         try:
             rgb = load_image(path)
         except ValueError as error:
             QMessageBox.warning(self, "Error", str(error))
             return
-        self.gray = to_gray(rgb)
-        self.original_view.show_array(self.gray)
-        self._update_control_states()
+        self.set_image(rgb)
+        self.image_loaded.emit(rgb, path)
         self._apply()
 
     def _apply(self):

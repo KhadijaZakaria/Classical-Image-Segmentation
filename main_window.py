@@ -2,6 +2,7 @@
 from pathlib import Path
 import logging
 import re
+import threading
 import time
 
 import numpy as np
@@ -13,37 +14,66 @@ from PyQt5.QtWidgets import (QApplication, QButtonGroup, QComboBox, QDoubleSpinB
 
 import mean_shift as ms
 import region_growing as rg
-from image_utils import load_image, to_gray
+from image_utils import load_image, resize_for_processing, to_gray
 from kmeans_tab import KMeansTab
 from thresholding_tab import ThresholdingTab
 from widgets import ImageCard, PlaceholderTab
 
 COLOR_MODE = "Color (RGB)"
 GRAY_MODE = "Grayscale"
+MEAN_SHIFT_MAX_DIMENSION = 512
 
 logger = logging.getLogger(__name__)
 
 
-class MeanShiftWorker(QObject):
-    completed = pyqtSignal(int, object, object, object, str)
-    failed = pyqtSignal(int, str)
+def _resize_nearest(image, output_shape):
+    """Resize a label map or preview image using nearest-neighbor sampling."""
+    out_height, out_width = output_shape
+    in_height, in_width = image.shape[:2]
+    if (in_height, in_width) == (out_height, out_width):
+        return image
+    y_indices = np.minimum(np.arange(out_height) * in_height // out_height, in_height - 1)
+    x_indices = np.minimum(np.arange(out_width) * in_width // out_width, in_width - 1)
+    return image[y_indices[:, None], x_indices[None, :]]
 
-    def __init__(self, request_id, image, options):
+
+class MeanShiftWorker(QObject):
+    completed = pyqtSignal(int, object, object, object, object, str)
+    failed = pyqtSignal(int, str)
+    cancelled = pyqtSignal(int)
+
+    def __init__(self, request_id, image, options, cancel_event, max_dimension):
         super().__init__()
         self.request_id = request_id
         self.image = image
         self.options = options
+        self.cancel_event = cancel_event
+        self.max_dimension = max_dimension
 
     @pyqtSlot()
     def run(self):
         try:
-            display, result = ms.segment(self.image, **self.options)
+            if self.cancel_event.is_set():
+                raise ms.MeanShiftCancelled("Mean Shift was cancelled.")
+            processing_image = resize_for_processing(self.image, self.max_dimension)
+            if self.cancel_event.is_set():
+                raise ms.MeanShiftCancelled("Mean Shift was cancelled.")
+            display, result = ms.segment(
+                processing_image, cancel_event=self.cancel_event, **self.options
+            )
+        except ms.MeanShiftCancelled:
+            self.cancelled.emit(self.request_id)
         except Exception as error:
             logger.exception("Mean Shift processing failed")
             self.failed.emit(self.request_id, f"{type(error).__name__}: {error}")
         else:
             self.completed.emit(
-                self.request_id, self.image, display, result, self.options["view"]
+                self.request_id,
+                self.image,
+                processing_image,
+                display,
+                result,
+                self.options["view"],
             )
 
 
@@ -598,6 +628,7 @@ class RegionGrowingTab(QWidget):
 
 class MeanShiftTab(QWidget):
     image_loaded = pyqtSignal(object, str)
+    worker_stopped = pyqtSignal()
 
     def __init__(self):
         super().__init__()
@@ -608,6 +639,8 @@ class MeanShiftTab(QWidget):
         self._is_running = False
         self._worker_thread = None
         self._worker = None
+        self._cancel_event = None
+        self._cancel_requested = False
         self._run_started_at = 0.0
         self._build_ui()
         self._connect_signals()
@@ -643,6 +676,7 @@ class MeanShiftTab(QWidget):
         # --- Parameters group ---
         self.method_box = QComboBox()
         self.method_box.addItems(ms.METHODS)
+        self.method_box.setCurrentText(ms.METHOD_OPTIMIZED)
         self.method_box.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
 
         self.kernel_box = QComboBox()
@@ -670,11 +704,11 @@ class MeanShiftTab(QWidget):
         self.hs_spin.setRange(1.0, 40.0)
         self.hs_spin.setSingleStep(1.0)
         self.hs_spin.setDecimals(1)
-        self.hs_spin.setValue(7.0)
+        self.hs_spin.setValue(4.0)
         self.hs_slider = QSlider(Qt.Horizontal)
         self.hs_slider.setRange(10, 400)
         self.hs_slider.setSingleStep(10)
-        self.hs_slider.setValue(70)
+        self.hs_slider.setValue(40)
 
         hs_row = QHBoxLayout()
         hs_row.addWidget(self.hs_slider, stretch=1)
@@ -698,11 +732,11 @@ class MeanShiftTab(QWidget):
         self.tol_spin.setRange(0.05, 10.0)
         self.tol_spin.setSingleStep(0.1)
         self.tol_spin.setDecimals(2)
-        self.tol_spin.setValue(0.50)
+        self.tol_spin.setValue(2.50)
 
         self.max_iter_spin = QSpinBox()
         self.max_iter_spin.setRange(1, 100)
-        self.max_iter_spin.setValue(20)
+        self.max_iter_spin.setValue(10)
 
         self.merge_spin = QDoubleSpinBox()
         self.merge_spin.setRange(0.0, 100.0)
@@ -901,6 +935,14 @@ class MeanShiftTab(QWidget):
             "Ready — click Run Mean Shift." if self.rgb is not None else "Upload an image to start."
         )
         self._update_control_states()
+        if self._is_running:
+            self.cancel_worker()
+
+    def cancel_worker(self):
+        if self._cancel_event is not None and not self._cancel_event.is_set():
+            self._cancel_requested = True
+            self._cancel_event.set()
+            self.status_label.setText("Cancelling Mean Shift...")
 
     def _clear_palette(self):
         while self.palette_container.count():
@@ -976,13 +1018,11 @@ class MeanShiftTab(QWidget):
 
         self.set_image(rgb)
         self.image_loaded.emit(rgb, path)
-        self._apply()
 
     def _on_image_mode_changed(self):
         if self.rgb is None:
             return
         self.original_view.show_array(self._active_image())
-        self._apply()
 
     def _on_view_changed(self):
         if self._last_result is not None and self._last_image is not None:
@@ -1015,30 +1055,53 @@ class MeanShiftTab(QWidget):
         }
 
         self._run_id += 1
+        self._cancel_event = threading.Event()
+        self._cancel_requested = False
         self._run_started_at = time.perf_counter()
         self._is_running = True
-        self.status_label.setText("Running Mean Shift...")
+        self.status_label.setText("Mean Shift running in background...")
         self._update_control_states()
 
         thread = QThread(self)
-        worker = MeanShiftWorker(self._run_id, image, options)
+        worker = MeanShiftWorker(
+            self._run_id,
+            image,
+            options,
+            self._cancel_event,
+            MEAN_SHIFT_MAX_DIMENSION,
+        )
         worker.moveToThread(thread)
         thread.started.connect(worker.run)
         worker.completed.connect(self._on_mean_shift_completed)
         worker.failed.connect(self._on_mean_shift_failed)
+        worker.cancelled.connect(self._on_mean_shift_cancelled)
         worker.completed.connect(thread.quit, Qt.DirectConnection)
         worker.failed.connect(thread.quit, Qt.DirectConnection)
+        worker.cancelled.connect(thread.quit, Qt.DirectConnection)
         worker.completed.connect(worker.deleteLater)
         worker.failed.connect(worker.deleteLater)
+        worker.cancelled.connect(worker.deleteLater)
         thread.finished.connect(self._on_mean_shift_thread_finished)
         thread.finished.connect(thread.deleteLater)
         self._worker_thread = thread
         self._worker = worker
         thread.start()
 
-    def _on_mean_shift_completed(self, request_id, image, display, result, view_mode):
+    def _on_mean_shift_completed(
+        self, request_id, image, processing_image, display, result, view_mode
+    ):
         if request_id != self._run_id:
             return
+        output_shape = image.shape[:2]
+        if processing_image.shape[:2] != output_shape:
+            result = dict(result)
+            result["labels"] = _resize_nearest(result["labels"], output_shape)
+            result["segmented"] = _resize_nearest(result["segmented"], output_shape)
+            display = (
+                result["segmented"]
+                if view_mode == ms.VIEW_MODE_COLORS
+                else _resize_nearest(display, output_shape)
+            )
         use_spatial = result["modes"].shape[2] > (3 if image.ndim == 3 else 1)
         self._last_result = result
         self._last_image = image
@@ -1047,9 +1110,14 @@ class MeanShiftTab(QWidget):
 
         engine_tag = "Opt" if result["method"] == ms.METHOD_OPTIMIZED else "Base"
         elapsed_ms = (time.perf_counter() - self._run_started_at) * 1000.0
+        preview_note = (
+            " · downscaled preview"
+            if processing_image.shape[:2] != output_shape
+            else ""
+        )
         self.status_label.setText(
             f"{result['num_clusters']} clusters · avg {result['mean_iterations']:.1f} iters · "
-            f"{engine_tag} · {elapsed_ms:.0f} ms"
+            f"{engine_tag} · {elapsed_ms:.0f} ms{preview_note}"
         )
 
     def _on_mean_shift_failed(self, request_id, message):
@@ -1058,16 +1126,22 @@ class MeanShiftTab(QWidget):
         self.status_label.setText("Mean Shift failed.")
         QMessageBox.warning(self, "Mean Shift error", message)
 
+    def _on_mean_shift_cancelled(self, request_id):
+        if request_id == self._run_id:
+            self.status_label.setText("Mean Shift cancelled.")
+
     def _on_mean_shift_thread_finished(self):
         self._worker = None
         self._worker_thread = None
+        self._cancel_event = None
         self._is_running = False
+        if self._cancel_requested and self._last_result is None:
+            self.status_label.setText(
+                "Ready — click Run Mean Shift." if self.rgb is not None else "Upload an image to start."
+            )
+        self._cancel_requested = False
         self._update_control_states()
-
-    def wait_for_worker(self):
-        """Wait for an active calculation before the owning window is destroyed."""
-        if self._worker_thread is not None and self._worker_thread.isRunning():
-            self._worker_thread.wait()
+        self.worker_stopped.emit()
 
 
 class MainWindow(QMainWindow):
@@ -1076,6 +1150,7 @@ class MainWindow(QMainWindow):
         self.setWindowTitle("Image Segmentation Studio")
         self.resize(1240, 740)
         self.shared_rgb = None
+        self._close_pending = False
 
         # --- Top shared workspace bar ---
         top_bar = QFrame()
@@ -1146,10 +1221,19 @@ class MainWindow(QMainWindow):
         self.mean_shift_tab.image_loaded.connect(
             lambda rgb, path: self._share_image(rgb, path, source=self.mean_shift_tab)
         )
+        self.mean_shift_tab.worker_stopped.connect(self._on_mean_shift_worker_stopped)
 
     def closeEvent(self, event):
-        self.mean_shift_tab.wait_for_worker()
+        if self.mean_shift_tab._is_running:
+            self._close_pending = True
+            self.mean_shift_tab.cancel_worker()
+            event.ignore()
+            return
         super().closeEvent(event)
+
+    def _on_mean_shift_worker_stopped(self):
+        if self._close_pending:
+            self.close()
 
     def _upload_shared_image(self):
         path, _ = QFileDialog.getOpenFileName(
@@ -1165,7 +1249,7 @@ class MainWindow(QMainWindow):
 
         self._share_image(rgb, path, source=None)
         current = self.tabs.currentWidget()
-        if hasattr(current, "_apply"):
+        if current is not self.mean_shift_tab and hasattr(current, "_apply"):
             current._apply()
 
     def _share_image(self, rgb, path, source=None):

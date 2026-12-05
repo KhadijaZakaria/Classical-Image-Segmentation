@@ -32,7 +32,7 @@ pip install numpy pillow matplotlib PyQt5
 ```bash
 python main.py
 ```
-Use **Upload Shared Image** in the top bar (or **Upload Image** / drag-and-drop inside any tab) to load an image across all tabs. Select **Region Growing** or **Mean Shift** from the tabs and configure any parameters directly in the UI. In the **Region Growing** tab under **Manual coordinates**, left-click directly on the **Original** image canvas to place `(y, x)` seeds.
+Use **Upload Shared Image** in the top bar (or **Upload Image** / drag-and-drop inside any tab) to load an image across all tabs. Select **Region Growing** or **Mean Shift** from the tabs and configure any parameters directly in the UI. Mean Shift runs only after clicking **Run Mean Shift**. In the **Region Growing** tab under **Manual coordinates**, left-click directly on the **Original** image canvas to place `(y, x)` seeds.
 
 ### 2. Run Tests
 ```bash
@@ -65,10 +65,10 @@ This generates synthetic grayscale and RGB images in `samples/`, runs parameter 
 ### Mean Shift (`mean_shift.py`)
 | Parameter | Description | Default |
 |---|---|---|
-| `spatial_bandwidth` ($K_s$) | Spatial Gaussian/search bandwidth in pixels (treated independently from color) | `10.0` |
+| `spatial_bandwidth` ($K_s$) | Spatial Gaussian/search bandwidth in pixels (treated independently from color) | `4.0` |
 | `color_bandwidth` ($K_f$) | Intensity / RGB color bandwidth | `20.0` |
-| `tol` | Convergence tolerance on the Mean Shift vector norm | `0.5` |
-| `max_iter` | Maximum Mean Shift iterations per point | `20` |
+| `tol` | Convergence tolerance on the Mean Shift vector norm | `2.5` |
+| `max_iter` | Maximum Mean Shift iterations per point | `10` |
 | `merge_threshold` | Color distance threshold for merging converged modes | `15.0` |
 | `kernel` | `Gaussian` (product spatial-range Gaussian) or `Uniform (flat)` | `Gaussian` |
 | `use_spatial` | Include `(y, x)` coordinates (`True`) or cluster purely in color/intensity space (`False`) | `True` |
@@ -86,9 +86,11 @@ This generates synthetic grayscale and RGB images in `samples/`, runs parameter 
   3. Unnecessary evaluations on already-converged pixels and large `(B, M, C)` temporary array allocations.
 - **Optimizations (`mean_shift_optimized`)** (mathematically equivalent to the baseline):
   - **Exact feature deduplication** with multiplicity weights when `use_spatial=False` (achieves >250× speedup on grayscale images with `max_mode_diff < 1e-12`).
-  - **Active-set pruning + $O(N)$-memory offset-vectorized spatial shifts** when `use_spatial=True`, keeping peak memory bounded while vectorizing updates across all active pixels.
+  - **Active-set pruning + bounded neighborhood-tile vectorization** when `use_spatial=True`, processing many offsets together with bounded temporary memory.
+  - **Spatially indexed mode merging**, checking only nearby centers before applying the same exact spatial and color thresholds.
   - **Adaptive tail switch** to direct slicing once few active pixels remain in late iterations.
   - **Bucketed vectorized mode merging** (`_merge_modes`) collapsing near-identical converged modes (`1e-4`) prior to greedy cluster assignment.
+- The GUI uses a **512-pixel maximum-side preview** for larger images and scales the segmentation map back to the original dimensions. This is approximate; the direct algorithm functions still process the full input array.
 
 ---
 

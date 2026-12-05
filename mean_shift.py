@@ -24,6 +24,15 @@ VIEW_BOUNDARY = "Boundary overlay"
 VIEW_MODES = (VIEW_MODE_COLORS, VIEW_CLUSTER_MAP, VIEW_BOUNDARY)
 
 
+class MeanShiftCancelled(Exception):
+    """Raised when an in-flight Mean Shift operation is cancelled."""
+
+
+def _check_cancelled(cancel_event):
+    if cancel_event is not None and cancel_event.is_set():
+        raise MeanShiftCancelled("Mean Shift was cancelled.")
+
+
 def _validate_inputs(
     image,
     spatial_bandwidth,
@@ -94,7 +103,14 @@ def _build_feature_grid(img, channels, use_spatial):
     return np.concatenate((yy[:, :, None], xx[:, :, None], color), axis=2)
 
 
-def _merge_modes(modes_flat, use_spatial, spatial_bandwidth, merge_threshold, spatial_merge_bandwidth=None):
+def _merge_modes(
+    modes_flat,
+    use_spatial,
+    spatial_bandwidth,
+    merge_threshold,
+    spatial_merge_bandwidth=None,
+    cancel_event=None,
+):
     """Merge converged mode vectors that fall within merge thresholds.
 
     Spatial and color distances are checked independently when `use_spatial` is True:
@@ -113,10 +129,12 @@ def _merge_modes(modes_flat, use_spatial, spatial_bandwidth, merge_threshold, sp
 
     # Collapse nearly-identical converged modes (within 1e-4) before greedy merging
     # for large speedups without changing cluster assignments.
+    _check_cancelled(cancel_event)
     quant = np.round(modes_flat, decimals=4)
     uniq_modes, inv_idx, uniq_counts = np.unique(
         quant, axis=0, return_inverse=True, return_counts=True
     )
+    _check_cancelled(cancel_event)
     inv_idx = inv_idx.ravel()
     # Use exact average of original modes per unique rounded bucket
     n_uniq = uniq_modes.shape[0]
@@ -133,32 +151,74 @@ def _merge_modes(modes_flat, use_spatial, spatial_bandwidth, merge_threshold, sp
     center_weights = np.empty(cap, dtype=np.float64)
     n_clusters = 0
     uniq_labels = np.empty(n_uniq, dtype=np.int32)
+    if use_spatial:
+        bucket_size = hs_merge if hs_merge > 0 else 1.0
+        bucket_radius = int(math.ceil(hs_merge / bucket_size))
+        spatial_buckets = {}
+        center_buckets = []
 
     for u_idx in order:
+        _check_cancelled(cancel_event)
         pt = uniq_exact[u_idx]
         w = float(uniq_counts[u_idx])
         matched = -1
 
         if n_clusters > 0:
-            active_centers = centers[:n_clusters]
-            dr2 = np.sum((active_centers[:, color_start:] - pt[color_start:]) ** 2, axis=1)
-            mask = dr2 <= color_thresh_sq
             if use_spatial:
-                ds2 = np.sum((active_centers[:, :2] - pt[:2]) ** 2, axis=1)
-                mask &= ds2 <= hs_merge_sq
-            if np.any(mask):
-                if use_spatial:
+                pt_bucket = (math.floor(pt[0] / bucket_size), math.floor(pt[1] / bucket_size))
+                candidate_set = set()
+                for dy in range(-bucket_radius, bucket_radius + 1):
+                    for dx in range(-bucket_radius, bucket_radius + 1):
+                        candidate_set.update(
+                            spatial_buckets.get(
+                                (pt_bucket[0] + dy, pt_bucket[1] + dx), ()
+                            )
+                        )
+                best_score = float("inf")
+                for candidate in sorted(candidate_set):
+                    center = centers[candidate]
+                    dr2 = 0.0
+                    for channel in range(color_start, dim):
+                        color_delta = center[channel] - pt[channel]
+                        dr2 += color_delta * color_delta
+                    if not dr2 <= color_thresh_sq:
+                        continue
+
+                    dy = center[0] - pt[0]
+                    dx = center[1] - pt[1]
+                    ds2 = dy * dy + dx * dx
+                    if not ds2 <= hs_merge_sq:
+                        continue
+
                     score = ds2 / max(hs_merge_sq, 1e-12) + dr2 / max(color_thresh_sq, 1e-12)
-                else:
-                    score = dr2
-                score = np.where(mask, score, np.inf)
-                matched = int(np.argmin(score))
+                    if score < best_score:
+                        best_score = score
+                        matched = candidate
+            else:
+                active_centers = centers[:n_clusters]
+                dr2 = np.sum((active_centers[:, color_start:] - pt[color_start:]) ** 2, axis=1)
+                mask = dr2 <= color_thresh_sq
+                if np.any(mask):
+                    score = np.where(mask, dr2, np.inf)
+                    matched = int(np.argmin(score))
 
         if matched >= 0:
             uniq_labels[u_idx] = matched
             center_weights[matched] += w
             center_sums[matched] += pt * w
             centers[matched] = center_sums[matched] / center_weights[matched]
+            if use_spatial:
+                old_bucket = center_buckets[matched]
+                new_bucket = (
+                    math.floor(centers[matched, 0] / bucket_size),
+                    math.floor(centers[matched, 1] / bucket_size),
+                )
+                if new_bucket != old_bucket:
+                    spatial_buckets[old_bucket].remove(matched)
+                    if not spatial_buckets[old_bucket]:
+                        del spatial_buckets[old_bucket]
+                    spatial_buckets.setdefault(new_bucket, set()).add(matched)
+                    center_buckets[matched] = new_bucket
         else:
             if n_clusters >= cap:
                 cap *= 2
@@ -173,6 +233,13 @@ def _merge_modes(modes_flat, use_spatial, spatial_bandwidth, merge_threshold, sp
             center_sums[n_clusters] = pt * w
             center_weights[n_clusters] = w
             uniq_labels[u_idx] = n_clusters
+            if use_spatial:
+                bucket = (
+                    math.floor(pt[0] / bucket_size),
+                    math.floor(pt[1] / bucket_size),
+                )
+                spatial_buckets.setdefault(bucket, set()).add(n_clusters)
+                center_buckets.append(bucket)
             n_clusters += 1
 
     raw_labels = uniq_labels[inv_idx]
@@ -196,8 +263,10 @@ def _finalize_result(
     spatial_merge_bandwidth,
     method_name,
     elapsed_ms,
+    cancel_event=None,
 ):
     """Merge modes, label pixels, and reconstruct segmented uint8 image."""
+    _check_cancelled(cancel_event)
     h, w, dim = modes_2d.shape
     labels_flat, cluster_centers = _merge_modes(
         modes_2d.reshape(-1, dim),
@@ -205,7 +274,9 @@ def _finalize_result(
         spatial_bandwidth=spatial_bandwidth,
         merge_threshold=merge_threshold,
         spatial_merge_bandwidth=spatial_merge_bandwidth,
+        cancel_event=cancel_event,
     )
+    _check_cancelled(cancel_event)
     labels_2d = labels_flat.reshape(h, w)
     color_start = 2 if use_spatial else 0
     center_colors = np.rint(np.clip(cluster_centers[:, color_start:], 0.0, 255.0)).astype(np.uint8)
@@ -228,24 +299,28 @@ def _finalize_result(
 
 def mean_shift_baseline(
     image,
-    spatial_bandwidth=10.0,
+    spatial_bandwidth=4.0,
     color_bandwidth=20.0,
-    tol=0.5,
-    max_iter=20,
+    tol=2.5,
+    max_iter=10,
     merge_threshold=15.0,
     kernel=KERNEL_GAUSSIAN,
     use_spatial=True,
     kernel_support=None,
     spatial_merge_bandwidth=None,
+    cancel_event=None,
 ):
     """Baseline Mean Shift segmentation processing every pixel sequentially."""
     t_start = time.perf_counter()
+    _check_cancelled(cancel_event)
     img, channels, support = _validate_inputs(
         image, spatial_bandwidth, color_bandwidth, tol, max_iter,
         merge_threshold, kernel, use_spatial, kernel_support,
     )
     h, w = img.shape[:2]
+    _check_cancelled(cancel_event)
     features = _build_feature_grid(img, channels, use_spatial)
+    _check_cancelled(cancel_event)
     modes = features.copy()
     iters_used = np.zeros((h, w), dtype=np.int32)
 
@@ -263,8 +338,10 @@ def mean_shift_baseline(
     if use_spatial:
         for y0 in range(h):
             for x0 in range(w):
+                _check_cancelled(cancel_event)
                 cur = modes[y0, x0].copy()
                 for it in range(1, max_iter + 1):
+                    _check_cancelled(cancel_event)
                     yc, xc = cur[0], cur[1]
                     cc = cur[2:]
 
@@ -305,8 +382,10 @@ def mean_shift_baseline(
         flat_modes = modes.reshape(-1, channels)
         flat_iters = iters_used.ravel()
         for idx in range(flat_feats.shape[0]):
+            _check_cancelled(cancel_event)
             cur = flat_modes[idx].copy()
             for it in range(1, max_iter + 1):
+                _check_cancelled(cancel_event)
                 dr2 = np.sum((flat_feats - cur) ** 2, axis=1)
                 mask = dr2 <= r_r_sq
                 if not np.any(mask):
@@ -342,20 +421,22 @@ def mean_shift_baseline(
         spatial_merge_bandwidth=spatial_merge_bandwidth,
         method_name=METHOD_BASELINE,
         elapsed_ms=elapsed_ms,
+        cancel_event=cancel_event,
     )
 
 
 def mean_shift_optimized(
     image,
-    spatial_bandwidth=10.0,
+    spatial_bandwidth=4.0,
     color_bandwidth=20.0,
-    tol=0.5,
-    max_iter=20,
+    tol=2.5,
+    max_iter=10,
     merge_threshold=15.0,
     kernel=KERNEL_GAUSSIAN,
     use_spatial=True,
     kernel_support=None,
     spatial_merge_bandwidth=None,
+    cancel_event=None,
 ):
     """Optimized Mean Shift segmentation using chunked vectorization and active-set pruning.
 
@@ -366,12 +447,15 @@ def mean_shift_optimized(
     update equations as `mean_shift_baseline`.
     """
     t_start = time.perf_counter()
+    _check_cancelled(cancel_event)
     img, channels, support = _validate_inputs(
         image, spatial_bandwidth, color_bandwidth, tol, max_iter,
         merge_threshold, kernel, use_spatial, kernel_support,
     )
+    _check_cancelled(cancel_event)
     h, w = img.shape[:2]
     features = _build_feature_grid(img, channels, use_spatial)
+    _check_cancelled(cancel_event)
 
     hs = float(spatial_bandwidth)
     hr = float(color_bandwidth)
@@ -389,6 +473,7 @@ def mean_shift_optimized(
         uniq_feats, inv_idx, uniq_counts = np.unique(
             flat_feats, axis=0, return_inverse=True, return_counts=True
         )
+        _check_cancelled(cancel_event)
         inv_idx = inv_idx.ravel()
         n_uniq = uniq_feats.shape[0]
         cur_modes = uniq_feats.copy()
@@ -398,12 +483,14 @@ def mean_shift_optimized(
 
         batch_size = max(16, min(1024, 1_500_000 // max(n_uniq, 1)))
         for it in range(1, max_iter + 1):
+            _check_cancelled(cancel_event)
             active_idx = np.flatnonzero(active)
             if active_idx.size == 0:
                 break
             uniq_iters[active_idx] = it
 
             for start in range(0, active_idx.size, batch_size):
+                _check_cancelled(cancel_event)
                 b_idx = active_idx[start:start + batch_size]
                 batch = cur_modes[b_idx]  # (B, C)
                 diff = uniq_feats[None, :, :] - batch[:, None, :]  # (B, U, C)
@@ -451,10 +538,14 @@ def mean_shift_optimized(
             # Pre-filter corner offsets whose distance exceeds r_s + sqrt(2)*0.5 + eps
             max_offset_dist = r_s + 0.8
             keep = (oy_grid * oy_grid + ox_grid * ox_grid) <= (max_offset_dist * max_offset_dist)
-            offsets = list(zip(oy_grid[keep].tolist(), ox_grid[keep].tolist()))
+            offset_y = oy_grid[keep]
+            offset_x = ox_grid[keep]
             color_channels = [np.ascontiguousarray(color_grid[:, :, c]) for c in range(channels)]
+            max_batch_elements = 75_000
+            batch_size = max(1, min(128, max_batch_elements // offset_y.size))
 
             for it in range(1, max_iter + 1):
+                _check_cancelled(cancel_event)
                 active_idx = np.flatnonzero(active)
                 if active_idx.size == 0:
                     break
@@ -463,8 +554,9 @@ def mean_shift_optimized(
                 n_active = active_idx.size
                 # Tail optimization: once few pixels remain active, direct spatial
                 # window slicing beats sweeping all offset pairs across the grid.
-                if n_active <= max(128, len(offsets) // 4):
+                if n_active <= max(128, offset_y.size // 4):
                     for pix_idx in active_idx:
+                        _check_cancelled(cancel_event)
                         cur = cur_modes[pix_idx]
                         yc_p, xc_p = cur[0], cur[1]
                         cc_p = cur[2:]
@@ -496,73 +588,53 @@ def mean_shift_optimized(
                             active[pix_idx] = False
                     continue
 
-                batch = cur_modes[active_idx]  # (A, 2+C)
-                yc = batch[:, 0]
-                xc = batch[:, 1]
-                cc = [batch[:, 2 + c] for c in range(channels)]
+                for start in range(0, n_active, batch_size):
+                    _check_cancelled(cancel_event)
+                    batch_idx = active_idx[start:start + batch_size]
+                    batch = cur_modes[batch_idx]
+                    yc = batch[:, 0]
+                    xc = batch[:, 1]
+                    cy_int = np.rint(yc).astype(np.int32)
+                    cx_int = np.rint(xc).astype(np.int32)
 
-                cy_int = np.rint(yc).astype(np.int32)
-                cx_int = np.rint(xc).astype(np.int32)
-
-                sw = np.zeros(n_active, dtype=np.float64)
-                sy = np.zeros(n_active, dtype=np.float64)
-                sx = np.zeros(n_active, dtype=np.float64)
-                sc = [np.zeros(n_active, dtype=np.float64) for _ in range(channels)]
-
-                for dy_off, dx_off in offsets:
-                    ny = cy_int + dy_off
-                    nx = cx_int + dx_off
-                    in_bounds = (ny >= 0) & (ny < h) & (nx >= 0) & (nx < w)
-                    idx = np.flatnonzero(in_bounds)
-                    if idx.size == 0:
-                        continue
-
-                    ny_i = ny[idx]
-                    nx_i = nx[idx]
-                    ds2 = (ny_i - yc[idx]) ** 2 + (nx_i - xc[idx]) ** 2
-                    m_sp = ds2 <= r_s_sq
-                    if not np.any(m_sp):
-                        continue
-
-                    idx = idx[m_sp]
-                    ny_i = ny_i[m_sp]
-                    nx_i = nx_i[m_sp]
-                    ds2 = ds2[m_sp]
-
-                    nc_vals = [ch[ny_i, nx_i] for ch in color_channels]
-                    dr2 = (nc_vals[0] - cc[0][idx]) ** 2
-                    for c in range(1, channels):
-                        dr2 += (nc_vals[c] - cc[c][idx]) ** 2
-
-                    m_rng = dr2 <= r_r_sq
-                    if not np.any(m_rng):
-                        continue
-
-                    idx = idx[m_rng]
-                    ny_i = ny_i[m_rng]
-                    nx_i = nx_i[m_rng]
-
-                    if is_gaussian:
-                        wv = np.exp(-0.5 * (ds2[m_rng] / hs_sq + dr2[m_rng] / hr_sq))
-                    else:
-                        wv = np.ones(idx.size, dtype=np.float64)
-
-                    sw[idx] += wv
-                    sy[idx] += wv * ny_i
-                    sx[idx] += wv * nx_i
+                    ny_raw = cy_int[:, None] + offset_y[None, :]
+                    nx_raw = cx_int[:, None] + offset_x[None, :]
+                    in_bounds = (ny_raw >= 0) & (ny_raw < h) & (nx_raw >= 0) & (nx_raw < w)
+                    ny = np.clip(ny_raw, 0, h - 1)
+                    nx = np.clip(nx_raw, 0, w - 1)
+                    ds2 = (ny_raw - yc[:, None]) ** 2 + (nx_raw - xc[:, None]) ** 2
+                    neighbors = [channel[ny, nx] for channel in color_channels]
+                    dr2 = np.zeros_like(ds2)
                     for c in range(channels):
-                        sc[c][idx] += wv * nc_vals[c][m_rng]
+                        color_diff = neighbors[c] - batch[:, 2 + c, None]
+                        dr2 += color_diff * color_diff
 
-                has_w = sw > 0.0
-                safe_sum = np.where(has_w, sw, 1.0)
-                cols = [sy / safe_sum, sx / safe_sum] + [sc[c] / safe_sum for c in range(channels)]
-                new_batch = np.column_stack(cols)
-                new_batch = np.where(has_w[:, None], new_batch, batch)
+                    valid = in_bounds & (ds2 <= r_s_sq) & (dr2 <= r_r_sq)
+                    if is_gaussian:
+                        weights = np.zeros_like(ds2)
+                        if np.any(valid):
+                            weights[valid] = np.exp(
+                                -0.5 * (ds2[valid] / hs_sq + dr2[valid] / hr_sq)
+                            )
+                    else:
+                        weights = valid.astype(np.float64)
 
-                shift_sq = np.sum((new_batch - batch) ** 2, axis=1)
-                cur_modes[active_idx] = new_batch
-                converged = (~has_w) | (shift_sq < tol_sq)
-                active[active_idx[converged]] = False
+                    weight_sum = weights.sum(axis=1)
+                    has_weights = weight_sum > 0.0
+                    safe_sum = np.where(has_weights, weight_sum, 1.0)
+                    cols = [
+                        (weights * ny).sum(axis=1) / safe_sum,
+                        (weights * nx).sum(axis=1) / safe_sum,
+                    ]
+                    for c in range(channels):
+                        cols.append((weights * neighbors[c]).sum(axis=1) / safe_sum)
+                    new_batch = np.column_stack(cols)
+                    new_batch = np.where(has_weights[:, None], new_batch, batch)
+
+                    shift_sq = np.sum((new_batch - batch) ** 2, axis=1)
+                    cur_modes[batch_idx] = new_batch
+                    converged = (~has_weights) | (shift_sq < tol_sq)
+                    active[batch_idx[converged]] = False
         else:
             # Large bandwidth relative to image size: vectorized all-pairs chunking
             batch_size = max(16, min(1024, 1_500_000 // max(n_pixels, 1)))
@@ -571,12 +643,14 @@ def mean_shift_optimized(
             all_c = flat_feats[:, 2:]
 
             for it in range(1, max_iter + 1):
+                _check_cancelled(cancel_event)
                 active_idx = np.flatnonzero(active)
                 if active_idx.size == 0:
                     break
                 flat_iters[active_idx] = it
 
                 for start in range(0, active_idx.size, batch_size):
+                    _check_cancelled(cancel_event)
                     b_idx = active_idx[start:start + batch_size]
                     batch = cur_modes[b_idx]
                     ds2 = (all_y[None, :] - batch[:, 0:1]) ** 2 + (all_x[None, :] - batch[:, 1:2]) ** 2
@@ -617,21 +691,23 @@ def mean_shift_optimized(
         spatial_merge_bandwidth=spatial_merge_bandwidth,
         method_name=METHOD_OPTIMIZED,
         elapsed_ms=elapsed_ms,
+        cancel_event=cancel_event,
     )
 
 
 def mean_shift(
     image,
-    spatial_bandwidth=10.0,
+    spatial_bandwidth=4.0,
     color_bandwidth=20.0,
-    tol=0.5,
-    max_iter=20,
+    tol=2.5,
+    max_iter=10,
     merge_threshold=15.0,
     kernel=KERNEL_GAUSSIAN,
     use_spatial=True,
     method=METHOD_OPTIMIZED,
     kernel_support=None,
     spatial_merge_bandwidth=None,
+    cancel_event=None,
 ):
     """Run Mean Shift segmentation using either the optimized or baseline engine."""
     if method == METHOD_OPTIMIZED:
@@ -646,6 +722,7 @@ def mean_shift(
             use_spatial=use_spatial,
             kernel_support=kernel_support,
             spatial_merge_bandwidth=spatial_merge_bandwidth,
+            cancel_event=cancel_event,
         )
     if method == METHOD_BASELINE:
         return mean_shift_baseline(
@@ -659,6 +736,7 @@ def mean_shift(
             use_spatial=use_spatial,
             kernel_support=kernel_support,
             spatial_merge_bandwidth=spatial_merge_bandwidth,
+            cancel_event=cancel_event,
         )
     raise ValueError(f"Unknown method: {method}. Expected one of {METHODS}.")
 
@@ -711,10 +789,10 @@ def render_segmentation(image, result, view=VIEW_MODE_COLORS):
 
 def segment(
     image,
-    spatial_bandwidth=10.0,
+    spatial_bandwidth=4.0,
     color_bandwidth=20.0,
-    tol=0.5,
-    max_iter=20,
+    tol=2.5,
+    max_iter=10,
     merge_threshold=15.0,
     kernel=KERNEL_GAUSSIAN,
     use_spatial=True,
@@ -722,6 +800,7 @@ def segment(
     view=VIEW_MODE_COLORS,
     kernel_support=None,
     spatial_merge_bandwidth=None,
+    cancel_event=None,
 ):
     """Run Mean Shift segmentation and return (display_image, result_dict)."""
     result = mean_shift(
@@ -736,6 +815,7 @@ def segment(
         method=method,
         kernel_support=kernel_support,
         spatial_merge_bandwidth=spatial_merge_bandwidth,
+        cancel_event=cancel_event,
     )
     display = render_segmentation(image, result, view=view)
     return display, result

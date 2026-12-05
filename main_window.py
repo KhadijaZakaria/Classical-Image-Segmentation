@@ -13,10 +13,11 @@ from PyQt5.QtWidgets import (QApplication, QButtonGroup, QComboBox, QDoubleSpinB
 
 import mean_shift as ms
 import region_growing as rg
+from agglomerative_tab import AgglomerativeTab
 from image_utils import load_image, to_gray
 from kmeans_tab import KMeansTab
 from thresholding_tab import ThresholdingTab
-from widgets import ImageCard, PlaceholderTab
+from widgets import ImageCard
 
 COLOR_MODE = "Color (RGB)"
 GRAY_MODE = "Grayscale"
@@ -1105,10 +1106,7 @@ class MainWindow(QMainWindow):
         self.kmeans_tab = KMeansTab()
         self.region_growing_tab = RegionGrowingTab()
         self.mean_shift_tab = MeanShiftTab()
-        self.agglomerative_tab = PlaceholderTab(
-            "Member 4", "Agglomerative Clustering",
-            ["Hierarchical clustering from scratch", "Linkage: single, complete, average",
-             "Different cluster counts"])
+        self.agglomerative_tab = AgglomerativeTab()
 
         self.tabs = QTabWidget()
         self.tabs.addTab(self.threshold_tab, "Thresholding")
@@ -1146,9 +1144,13 @@ class MainWindow(QMainWindow):
         self.mean_shift_tab.image_loaded.connect(
             lambda rgb, path: self._share_image(rgb, path, source=self.mean_shift_tab)
         )
+        self.agglomerative_tab.image_loaded.connect(
+            lambda rgb, path: self._share_image(rgb, path, source=self.agglomerative_tab)
+        )
 
     def closeEvent(self, event):
         self.mean_shift_tab.wait_for_worker()
+        self.agglomerative_tab.wait_for_worker()
         super().closeEvent(event)
 
     def _upload_shared_image(self):

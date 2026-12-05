@@ -15,6 +15,7 @@ class ImageView(QLabel):
 
     image_dropped = pyqtSignal(str)
     content_changed = pyqtSignal(object)
+    pixel_clicked = pyqtSignal(int, int)
 
     def __init__(self, placeholder_text, allow_drop=True):
         super().__init__(placeholder_text)
@@ -79,6 +80,23 @@ class ImageView(QLabel):
     def resizeEvent(self, event):
         super().resizeEvent(event)
         self._refresh()
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton and self._array is not None and self._pixmap is not None:
+            displayed = self.pixmap()
+            if displayed is not None and not displayed.isNull():
+                pw, ph = displayed.width(), displayed.height()
+                if pw > 0 and ph > 0:
+                    off_x = (self.width() - pw) / 2.0
+                    off_y = (self.height() - ph) / 2.0
+                    rel_x = event.pos().x() - off_x
+                    rel_y = event.pos().y() - off_y
+                    if 0 <= rel_x < pw and 0 <= rel_y < ph:
+                        img_h, img_w = self._array.shape[:2]
+                        ix = min(max(int(rel_x * img_w / pw), 0), img_w - 1)
+                        iy = min(max(int(rel_y * img_h / ph), 0), img_h - 1)
+                        self.pixel_clicked.emit(iy, ix)
+        super().mousePressEvent(event)
 
     def _refresh(self):
         if self._pixmap is not None:

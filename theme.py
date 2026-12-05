@@ -161,7 +161,7 @@ QPushButton#smallButton {
     font-size: 9pt;
 }
 
-QComboBox, QSpinBox, QDoubleSpinBox {
+QComboBox, QSpinBox, QDoubleSpinBox, QLineEdit {
     background-color: #14161B;
     color: #E5E7EB;
     border: 1px solid #2E3442;
@@ -170,11 +170,11 @@ QComboBox, QSpinBox, QDoubleSpinBox {
     min-height: 20px;
 }
 
-QComboBox:hover, QSpinBox:hover, QDoubleSpinBox:hover {
+QComboBox:hover, QSpinBox:hover, QDoubleSpinBox:hover, QLineEdit:hover {
     border-color: #4B5563;
 }
 
-QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus {
+QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus, QLineEdit:focus {
     border-color: #3B82F6;
 }
 

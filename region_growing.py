@@ -11,8 +11,7 @@ SEED_MODES = (SEED_AUTO, SEED_MANUAL)
 CRIT_SEED_DIFF = "Seed intensity difference"
 CRIT_MEAN_DIFF = "Region mean difference"
 CRIT_MEAN_VAR = "Mean & variance (adaptive)"
-CRIT_COLOR_RGB = "Color similarity (RGB)"
-CRITERIA = (CRIT_SEED_DIFF, CRIT_MEAN_DIFF, CRIT_MEAN_VAR, CRIT_COLOR_RGB)
+CRITERIA = (CRIT_SEED_DIFF, CRIT_MEAN_DIFF, CRIT_MEAN_VAR)
 
 CONN_4 = 4
 CONN_8 = 8
@@ -373,8 +372,6 @@ def region_growing(
         raise ValueError(f"connectivity must be 4 or 8, got {connectivity}.")
     if criterion not in CRITERIA:
         raise ValueError(f"Unknown criterion: {criterion}. Expected one of {CRITERIA}.")
-    if criterion == CRIT_COLOR_RGB and not is_rgb:
-        raise ValueError("Color similarity criterion requires an RGB image (H, W, 3).")
     if max_iter < 1:
         raise ValueError("max_iter must be at least 1.")
 
@@ -465,18 +462,17 @@ def region_growing(
                             sigma = math.sqrt(max(m2s[reg_id] / cnt, 0.0))
                             bound = min(thresh * 2.0, thresh * 0.6 + std_factor * sigma)
                             accept = dist <= bound
-                    else:  # CRIT_COLOR_RGB (Redmean perceptual RGB distance scaled to Euclidean range)
-                        mr, mg, mb = mu[0], mu[1], mu[2]
-                        r_mean = 0.5 * (pr + mr)
-                        dr = pr - mr
-                        dg = pg - mg
-                        db = pb - mb
-                        dist_sq = (
-                            (2.0 + r_mean / 256.0) * dr * dr
-                            + 4.0 * dg * dg
-                            + (2.0 + (255.0 - r_mean) / 256.0) * db * db
-                        ) / 3.0
-                        accept = dist_sq <= thresh_sq
+                    else:  # CRIT_MEAN_VAR
+                        dr = pr - mu[0]
+                        dg = pg - mu[1]
+                        db = pb - mu[2]
+                        dist = math.sqrt(dr * dr + dg * dg + db * db)
+                        if cnt < min_var_samples:
+                            accept = dist <= thresh
+                        else:
+                            sigma = math.sqrt(max(m2s[reg_id] / cnt, 0.0))
+                            bound = min(thresh * 2.0, thresh * 0.6 + std_factor * sigma)
+                            accept = dist <= bound
 
                     if accept:
                         labels_list[ny][nx] = reg_id
